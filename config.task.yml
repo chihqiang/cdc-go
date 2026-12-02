@@ -69,6 +69,12 @@ consumer:
     connection_timeout: 30
     nack_redelivery_delay: 0
 
+# ---------- Retry Configuration ----------
+retry:
+  max_retries: 3
+  initial_interval_ms: 200
+  max_interval_ms: 2000
+
 # ---------- Task Definitions ----------
 # A list of LogTask definitions. Each task watches a main table and optionally
 # a set of sub tables whose changes also affect a row of the main table.

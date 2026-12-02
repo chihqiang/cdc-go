@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/chihqiang/cdc-go/config"
+	"github.com/chihqiang/cdc-go/lib/retry"
 	"github.com/chihqiang/cdc-go/queue/producer"
 	"github.com/chihqiang/cdc-go/source"
 	"github.com/chihqiang/cdc-go/store"
@@ -82,6 +83,10 @@ func ListenCommand() *cli.Command {
 // Listen starts the entire CDC listening process, including data source, storage, and producer handling
 func Listen(ctx context.Context, config *config.Config) error {
 	logx.Info("starting with configuration: %s", config)
+	retryer, err := retry.New(config.Retry)
+	if err != nil {
+		return err
+	}
 	iSource, iStore, iProducer, err := SetupComponents(config)
 	if err != nil {
 		return err
@@ -116,7 +121,9 @@ func Listen(ctx context.Context, config *config.Config) error {
 					logx.Info("event channel closed, consumer exiting")
 					return
 				}
-				if err := producer.SendWithRetry(ctx, iProducer, event, 3); err != nil {
+				if err := retryer.Do(ctx, func() error {
+					return iProducer.Send(ctx, event)
+				}, producer.IsRetriable); err != nil {
 					logx.Error("failed to send event after retries, error: %v, db: %s, table: %s, type: %s, pos: %d",
 						err, event.Row.Database, event.Row.Table, event.Row.Type, event.Pos)
 				}

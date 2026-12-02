@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chihqiang/cdc-go/lib/retry"
 	"github.com/chihqiang/cdc-go/queue/consumer"
 	"github.com/chihqiang/cdc-go/types"
 	"github.com/chihqiang/logx"
@@ -32,6 +33,7 @@ type Runner struct {
 	// consumer is what Run reads the events from. The other two runs are asked
 	// for by a caller, so this is only needed by Run.
 	consumer consumer.IConsumer
+	retryer  *retry.Retry
 
 	// watched routes a table to the tasks watching it.
 	watched watchers
@@ -43,27 +45,45 @@ type Runner struct {
 	consuming bool
 }
 
-// NewRunner Builds a runner that executes the given tasks for the changes it is
-// given.
+// NewRunner builds a runner that executes the given tasks for the changes it is
+// given. Failures are returned without retrying.
 //
 // The tables of every task are read once, so a task that declares them cannot
 // fail the routing later; a declaration that says too little fails here instead.
 // The consumer can be nil when only the runs a caller asks for are used.
 func NewRunner(c consumer.IConsumer, tasks ...ITask) (*Runner, error) {
+	return buildRunner(c, nil, tasks...)
+}
+
+// NewRunnerWithRetry builds a runner that retries task failures encountered
+// while handling consumed events, using retryConfig.
+//
+// The tables of every task are read once, so a task that declares them cannot
+// fail the routing later; a declaration that says too little fails here instead.
+// The consumer can be nil when only the runs a caller asks for are used.
+func NewRunnerWithRetry(c consumer.IConsumer, retryConfig retry.Config, tasks ...ITask) (*Runner, error) {
+	retryer, err := retry.New(retryConfig)
+	if err != nil {
+		return nil, err
+	}
+	return buildRunner(c, retryer, tasks...)
+}
+
+func buildRunner(c consumer.IConsumer, retryer *retry.Retry, tasks ...ITask) (*Runner, error) {
 	watched, err := indexTasks(tasks)
 	if err != nil {
 		return nil, err
 	}
-	return &Runner{consumer: c, watched: watched}, nil
+	return &Runner{consumer: c, retryer: retryer, watched: watched}, nil
 }
 
 // Run Consumes the events and executes the tasks they belong to, until the
 // context is canceled or Close is called.
 //
-// An error from a task leaves the change unacknowledged and the middleware
-// delivers it again: the tasks that already ran are then run a second time,
-// which is why a task has to be repeatable. Only one Run at a time reads from
-// the consumer.
+// When the runner was built with NewRunnerWithRetry, each task failure is retried
+// using the supplied configuration. If it still fails, the change is left
+// unacknowledged for the middleware to redeliver. Only one Run at a time reads
+// from the consumer.
 func (r *Runner) Run(ctx context.Context) error {
 	r.mu.Lock()
 	if r.consuming {
@@ -75,7 +95,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		return errors.New("the runner has no consumer to read the events from")
 	}
 	r.consuming = true
-	consumer := r.consumer
+	eventConsumer := r.consumer
 	r.mu.Unlock()
 
 	defer func() {
@@ -84,7 +104,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		r.mu.Unlock()
 	}()
 
-	return consumer.Consume(ctx, r.handle)
+	return eventConsumer.Consume(ctx, r.handle)
 }
 
 // RunByPrimaryKey Executes every task watching table for one row of their main
@@ -237,7 +257,13 @@ func (r *Runner) handle(ctx context.Context, event types.EventData) error {
 				key, w.keyColumn(), w.keyRole())
 			return nil
 		}
-		return r.runTask(ctx, w, key, event.Row, mainPkVal)
+		runTask := func() error {
+			return r.runTask(ctx, w, key, event.Row, mainPkVal)
+		}
+		if r.retryer == nil {
+			return runTask()
+		}
+		return r.retryer.Do(ctx, runTask, nil)
 	})
 }
 

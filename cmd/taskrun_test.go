@@ -3,32 +3,60 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/chihqiang/cdc-go/lib/retry"
 	"github.com/chihqiang/cdc-go/queue/consumer"
 	"github.com/chihqiang/cdc-go/task"
+	"github.com/chihqiang/cdc-go/types"
 	"github.com/chihqiang/cli"
 	"github.com/chihqiang/logx"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type taskCommandsTestConsumer struct {
 	consumed bool
 	closed   bool
+	event    *types.EventData
 }
 
-func (c *taskCommandsTestConsumer) Consume(context.Context, consumer.Handler) error {
+func (c *taskCommandsTestConsumer) Consume(ctx context.Context, handler consumer.Handler) error {
 	c.consumed = true
+	if c.event != nil {
+		return handler(ctx, *c.event)
+	}
 	return nil
 }
 
 func (c *taskCommandsTestConsumer) Close() error {
 	c.closed = true
+	return nil
+}
+
+type flakyTask struct {
+	calls atomic.Int32
+}
+
+func (t *flakyTask) Name() string { return "flaky-task" }
+func (t *flakyTask) MainTable() task.Table {
+	return task.Table{Database: "app", Name: "user", PrimaryKey: "id"}
+}
+func (t *flakyTask) SubTables() []task.Table { return nil }
+func (t *flakyTask) RunByPrimaryKey(context.Context, task.Table, types.EventRowData, types.PrimaryKey) error {
+	if t.calls.Add(1) < 3 {
+		return errors.New("temporary task failure")
+	}
+	return nil
+}
+func (t *flakyTask) RunByTimeRange(context.Context, task.Table, time.Time, time.Time) error {
 	return nil
 }
 
@@ -156,6 +184,29 @@ func TestTaskCommand_RunsInjectedTasksAndConsumer(t *testing.T) {
 	assert.Contains(t, output, "task runner stopped")
 }
 
+func TestTaskCommand_RetriesConsumerHandler(t *testing.T) {
+	event := types.EventData{Row: types.EventRowData{
+		Database: "app",
+		Table:    "user",
+		Data:     map[string]any{"id": int64(42)},
+	}}
+	eventConsumer := &taskCommandsTestConsumer{event: &event}
+	flaky := &flakyTask{}
+	command := NewTaskCommand()
+	require.NoError(t, command.SetDependencies(eventConsumer, flaky))
+	require.NoError(t, command.SetRetryConfig(retry.Config{
+		MaxRetries:        2,
+		InitialIntervalMS: 1,
+		MaxIntervalMS:     1,
+	}))
+
+	err := appForTaskCommand(command).Run(context.Background(), []string{"external-app", "run"})
+
+	assert.NoError(t, err)
+	assert.Equal(t, int32(3), flaky.calls.Load())
+	assert.True(t, eventConsumer.closed)
+}
+
 func TestTaskCommand_AppendTasksAppendsTasks(t *testing.T) {
 	logs := logsOf(t)
 	command := NewTaskCommand()
@@ -270,6 +321,47 @@ func TestTaskCommand_LoadsYAMLIntoCommandAtEntry(t *testing.T) {
 	assert.Contains(t, logs(), "the row 42 of app.ticket")
 }
 
+func TestLoadTaskConfig_RetrySettings(t *testing.T) {
+	cfg, err := LoadTaskConfig(filepath.Join("..", "config.task.yml"))
+	require.NoError(t, err)
+	assert.Equal(t, 3, cfg.Retry.MaxRetries)
+	assert.Equal(t, 200, cfg.Retry.InitialIntervalMS)
+	assert.Equal(t, 2000, cfg.Retry.MaxIntervalMS)
+}
+
+func TestLoadTaskConfig_RetrySettingsCanBeOverridden(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tasks.yml")
+	content := `consumer:
+  type: redis
+retry:
+  max_retries: 5
+  initial_interval_ms: 50
+  max_interval_ms: 500
+tasks: []
+`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+	cfg, err := LoadTaskConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, 5, cfg.Retry.MaxRetries)
+	assert.Equal(t, 50, cfg.Retry.InitialIntervalMS)
+	assert.Equal(t, 500, cfg.Retry.MaxIntervalMS)
+}
+
+func TestLoadTaskConfig_RejectsInvalidRetrySettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tasks.yml")
+	content := `consumer:
+  type: redis
+retry:
+  max_retries: -1
+tasks: []
+`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+	_, err := LoadTaskConfig(path)
+	require.ErrorContains(t, err, "max_retries cannot be negative")
+}
+
 func TestTaskCommand_RequiresConfigFlagBeforeSubcommand(t *testing.T) {
 	path := writeTaskConfig(t, "ticket")
 
@@ -308,6 +400,9 @@ func yamlTaskAppForTest() *cli.Command {
 		}
 		cfg, err := LoadTaskConfig(in.String(TaskConfigFlag))
 		if err != nil {
+			return ctx, err
+		}
+		if err := taskCommand.SetRetryConfig(cfg.Retry); err != nil {
 			return ctx, err
 		}
 		if err := taskCommand.SetDependencies(nil, cfg.BuildTasks()...); err != nil {

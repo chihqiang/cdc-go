@@ -114,13 +114,14 @@ JSON. Point `producer.type` at a middleware to publish them elsewhere.
 
 ## Configuration
 
-The publisher reads one YAML file made of three sections:
+The publisher reads one YAML file made of four sections:
 
 | Section | Purpose |
 | --- | --- |
 | `store` | Where the binlog offset is persisted: `file` or `redis`. |
 | `source` | Where changes are read from: currently `mysql`. |
 | `producer` | Where events are sent: `stdout`, `redis`, `kafka`, `rabbitmq`, `rocketmq` or `pulsar`. |
+| `retry` | Retry count and exponential backoff intervals for failed sends. |
 
 The complete example is [`config.yml`](./config.yml). Only the block selected
 by each `type` field is used.
@@ -201,6 +202,17 @@ Filtering order:
 The RabbitMQ producer declares the exchange and queue, and binds the queue with
 `routing_key` on startup. The Redis producer pushes each event with `LPUSH` onto
 the configured list, so the consumer reads with `BRPOP`.
+
+### `retry`
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `max_retries` | `3` | Additional attempts after the initial send; maximum `100`. |
+| `initial_interval_ms` | `200` | Delay before the first retry, in milliseconds. |
+| `max_interval_ms` | `2000` | Maximum exponential backoff interval; maximum `3600000` ms (1 hour). |
+
+Non-retriable errors, such as JSON serialization failures, are returned without
+retrying. The retry wait is interrupted when the application context is canceled.
 
 ### Environment variables read by the example file
 

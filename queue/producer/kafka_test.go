@@ -44,7 +44,7 @@ func TestKafkaProducer_Send_InvalidJSON(t *testing.T) {
 	// Verify it's a JSON marshal error (non-retriable).
 	var marshalErr *json.MarshalerError
 	var unsupportedTypeErr *json.UnsupportedTypeError
-	if !isRetriable(err) {
+	if !IsRetriable(err) {
 		// Good: non-retriable error.
 		return
 	}
