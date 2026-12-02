@@ -118,9 +118,10 @@ retry:
 ```
 
 `max_retries` counts additional attempts after the first, per task and event
-delivery. If a task still fails, the middleware decides whether to redeliver the
-event; a redelivery can run all matching tasks again, so tasks should be
-repeatable. Redis lists do not support requeueing a failed message.
+delivery, up to 100. `max_interval_ms` cannot exceed 3,600,000 (one hour). If a
+task still fails, the middleware decides whether to redeliver the event; a
+redelivery can run all matching tasks again, so tasks should be repeatable.
+Redis lists do not support requeueing a failed message.
 
 ### `run-by-pk`
 

@@ -207,9 +207,9 @@ the configured list, so the consumer reads with `BRPOP`.
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `max_retries` | `3` | Additional attempts after the initial send. |
+| `max_retries` | `3` | Additional attempts after the initial send; maximum `100`. |
 | `initial_interval_ms` | `200` | Delay before the first retry, in milliseconds. |
-| `max_interval_ms` | `2000` | Maximum exponential backoff interval, in milliseconds. |
+| `max_interval_ms` | `2000` | Maximum exponential backoff interval; maximum `3600000` ms (1 hour). |
 
 Non-retriable errors, such as JSON serialization failures, are returned without
 retrying. The retry wait is interrupted when the application context is canceled.

@@ -70,6 +70,25 @@ func TestDoRejectsInvalidInput(t *testing.T) {
 	assert.Error(t, retryer.Do(context.Background(), nil, nil))
 }
 
+func TestConfigValidateBounds(t *testing.T) {
+	cfg := Config{
+		MaxRetries:        maxRetries,
+		InitialIntervalMS: maxIntervalMS,
+		MaxIntervalMS:     maxIntervalMS,
+	}
+	assert.NoError(t, cfg.Validate())
+
+	cfg.MaxRetries++
+	assert.ErrorContains(t, cfg.Validate(), "max_retries cannot exceed")
+
+	cfg = Config{
+		MaxRetries:        0,
+		InitialIntervalMS: maxIntervalMS + 1,
+		MaxIntervalMS:     maxIntervalMS + 1,
+	}
+	assert.ErrorContains(t, cfg.Validate(), "max_interval_ms cannot exceed")
+}
+
 func newTestRetry(t *testing.T, cfg Config) *Retry {
 	t.Helper()
 	retryer, err := New(cfg)

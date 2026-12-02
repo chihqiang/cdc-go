@@ -10,6 +10,11 @@ import (
 	"github.com/cenkalti/backoff/v7"
 )
 
+const (
+	maxRetries    = 100
+	maxIntervalMS = int(time.Hour / time.Millisecond)
+)
+
 type Config struct {
 	MaxRetries        int `json:"max_retries,default=3"`
 	InitialIntervalMS int `json:"initial_interval_ms,default=200"`
@@ -32,8 +37,14 @@ func (c Config) Validate() error {
 	if c.MaxRetries < 0 {
 		return errors.New("max_retries cannot be negative")
 	}
+	if c.MaxRetries > maxRetries {
+		return fmt.Errorf("max_retries cannot exceed %d", maxRetries)
+	}
 	if c.InitialIntervalMS <= 0 {
 		return errors.New("initial_interval_ms must be positive")
+	}
+	if c.MaxIntervalMS > maxIntervalMS {
+		return fmt.Errorf("max_interval_ms cannot exceed %d", maxIntervalMS)
 	}
 	if c.MaxIntervalMS < c.InitialIntervalMS {
 		return errors.New("max_interval_ms must be greater than or equal to initial_interval_ms")
