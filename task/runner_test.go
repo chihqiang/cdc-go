@@ -164,12 +164,26 @@ func TestRun_RetriesOnlyTheTaskThatFailed(t *testing.T) {
 		InitialIntervalMS: 1,
 		MaxIntervalMS:     1,
 	}
-	r, err := NewRunner(c, retryConfig, failing, working)
+	r, err := NewRunnerWithRetry(c, retryConfig, failing, working)
 	require.NoError(t, err)
 
 	assert.NoError(t, r.Run(context.Background()))
 	assert.Equal(t, 3, failing.calls)
 	assert.Len(t, working.recorded(), 1)
+}
+
+func TestRun_DoesNotRetryWithoutRetryConfig(t *testing.T) {
+	failing := &transientTask{main: tableUser, failures: 1}
+	c := &fakeConsumer{events: []types.EventData{
+		change("app", "user", map[string]any{"id": int64(1)}),
+	}}
+	r, err := NewRunner(c, failing)
+	require.NoError(t, err)
+
+	err = r.Run(context.Background())
+
+	assert.ErrorContains(t, err, "temporary task failure")
+	assert.Equal(t, 1, failing.calls)
 }
 
 func TestRun_ReportsWhichTaskFailed(t *testing.T) {

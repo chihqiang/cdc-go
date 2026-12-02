@@ -46,16 +46,30 @@ type Runner struct {
 }
 
 // NewRunner builds a runner that executes the given tasks for the changes it is
-// given, using retryConfig for failures while handling consumed events.
+// given. Failures are returned without retrying.
 //
 // The tables of every task are read once, so a task that declares them cannot
 // fail the routing later; a declaration that says too little fails here instead.
 // The consumer can be nil when only the runs a caller asks for are used.
-func NewRunner(c consumer.IConsumer, retryConfig retry.Config, tasks ...ITask) (*Runner, error) {
+func NewRunner(c consumer.IConsumer, tasks ...ITask) (*Runner, error) {
+	return buildRunner(c, nil, tasks...)
+}
+
+// NewRunnerWithRetry builds a runner that retries task failures encountered
+// while handling consumed events, using retryConfig.
+//
+// The tables of every task are read once, so a task that declares them cannot
+// fail the routing later; a declaration that says too little fails here instead.
+// The consumer can be nil when only the runs a caller asks for are used.
+func NewRunnerWithRetry(c consumer.IConsumer, retryConfig retry.Config, tasks ...ITask) (*Runner, error) {
 	retryer, err := retry.New(retryConfig)
 	if err != nil {
 		return nil, err
 	}
+	return buildRunner(c, retryer, tasks...)
+}
+
+func buildRunner(c consumer.IConsumer, retryer *retry.Retry, tasks ...ITask) (*Runner, error) {
 	watched, err := indexTasks(tasks)
 	if err != nil {
 		return nil, err
@@ -66,9 +80,10 @@ func NewRunner(c consumer.IConsumer, retryConfig retry.Config, tasks ...ITask) (
 // Run Consumes the events and executes the tasks they belong to, until the
 // context is canceled or Close is called.
 //
-// Each task failure is retried using the configuration passed to NewRunner. If
-// a task still fails, the change is left unacknowledged for the middleware to
-// redeliver. Only one Run at a time reads from the consumer.
+// When the runner was built with NewRunnerWithRetry, each task failure is retried
+// using the supplied configuration. If it still fails, the change is left
+// unacknowledged for the middleware to redeliver. Only one Run at a time reads
+// from the consumer.
 func (r *Runner) Run(ctx context.Context) error {
 	r.mu.Lock()
 	if r.consuming {
@@ -242,9 +257,13 @@ func (r *Runner) handle(ctx context.Context, event types.EventData) error {
 				key, w.keyColumn(), w.keyRole())
 			return nil
 		}
-		return r.retryer.Do(ctx, func() error {
+		runTask := func() error {
 			return r.runTask(ctx, w, key, event.Row, mainPkVal)
-		}, nil)
+		}
+		if r.retryer == nil {
+			return runTask()
+		}
+		return r.retryer.Do(ctx, runTask, nil)
 	})
 }
 

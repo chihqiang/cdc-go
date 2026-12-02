@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chihqiang/cdc-go/lib/retry"
 	"github.com/chihqiang/cdc-go/queue/consumer"
 	"github.com/chihqiang/cdc-go/types"
 	"github.com/stretchr/testify/assert"
@@ -137,11 +136,7 @@ func (f *fakeConsumer) Close() error {
 // newRunner builds the runner of the tests, with c as what it consumes from.
 func newRunner(t *testing.T, c consumer.IConsumer, tasks ...ITask) *Runner {
 	t.Helper()
-	r, err := NewRunner(c, retry.Config{
-		MaxRetries:        0,
-		InitialIntervalMS: 1,
-		MaxIntervalMS:     1,
-	}, tasks...)
+	r, err := NewRunner(c, tasks...)
 	assert.NoError(t, err)
 	return r
 }

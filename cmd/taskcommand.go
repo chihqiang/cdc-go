@@ -68,7 +68,7 @@ func (c *TaskCommand) SetRetryConfig(cfg retry.Config) error {
 // AppendTasks validates and appends tasks used by the commands.
 func (c *TaskCommand) AppendTasks(tasks ...task.ITask) error {
 	combinedTasks := append(append([]task.ITask(nil), c.tasks...), tasks...)
-	if _, err := task.NewRunner(nil, retry.DefaultConfig(), combinedTasks...); err != nil {
+	if _, err := task.NewRunner(nil, combinedTasks...); err != nil {
 		return fmt.Errorf("failed to append task command tasks: %w", err)
 	}
 	c.tasks = combinedTasks
@@ -289,7 +289,15 @@ func WithExecutionStats(name string, action cli.ActionFunc) cli.ActionFunc {
 }
 
 func (c *TaskCommand) newRunner(eventConsumer consumer.IConsumer, out *cli.Output) (*task.Runner, error) {
-	runner, err := task.NewRunner(eventConsumer, c.retry, c.tasks...)
+	var (
+		runner *task.Runner
+		err    error
+	)
+	if eventConsumer == nil {
+		runner, err = task.NewRunner(nil, c.tasks...)
+	} else {
+		runner, err = task.NewRunnerWithRetry(eventConsumer, c.retry, c.tasks...)
+	}
 	if err != nil {
 		if eventConsumer != nil {
 			if cerr := eventConsumer.Close(); cerr != nil {
