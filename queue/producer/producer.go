@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"time"
 
 	"github.com/chihqiang/cdc-go/types"
 )
@@ -75,10 +73,10 @@ func NewProducer(cfg Config) (IProducer, error) {
 	return creator(cfg)
 }
 
-// isRetriable returns false for errors that will never succeed on retry,
+// IsRetriable returns false for errors that will never succeed on retry,
 // such as a JSON marshal failure, and true for everything else (network
 // errors, broker rejections, timeouts, ...).
-func isRetriable(err error) bool {
+func IsRetriable(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -95,34 +93,4 @@ func isRetriable(err error) bool {
 		return false
 	}
 	return true
-}
-
-// SendWithRetry Sends with retry functionality using exponential backoff.
-// Non-retriable errors (e.g. JSON serialization failures) return immediately
-// without wasting retry attempts.
-func SendWithRetry(ctx context.Context, producer IProducer, event types.EventData, maxRetries int) error {
-	var lastErr error
-	for i := 0; i <= maxRetries; i++ {
-		if err := producer.Send(ctx, event); err == nil {
-			return nil
-		} else {
-			lastErr = err
-			if !isRetriable(err) {
-				return err
-			}
-			if i < maxRetries {
-				// Exponential backoff: 200ms, 400ms, 800ms, ... capped at 2s.
-				backoff := time.Duration(math.Pow(2, float64(i+1))) * 100 * time.Millisecond
-				if backoff > 2*time.Second {
-					backoff = 2 * time.Second
-				}
-				select {
-				case <-time.After(backoff):
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-		}
-	}
-	return lastErr
 }

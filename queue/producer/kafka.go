@@ -51,8 +51,8 @@ func NewKafkaProducer(cfg KafkaConfig) (*KafkaProducer, error) {
 		// metadata request carries allow_auto_topic_creation=false and every
 		// send fails with UnknownTopicOrPartition, whatever the broker's
 		// auto.create.topics.enable says. The creation is still in flight when
-		// the first answer arrives, so that first attempt fails and the retry
-		// loop in SendWithRetry is what delivers the event.
+		// the first answer arrives, so that first attempt fails and the
+		// caller's retry loop is what delivers the event.
 		AllowAutoTopicCreation: true,
 		// Send is called with a single message at a time, so a batch can never
 		// hold more than one: flushing it as soon as it is full writes it right
@@ -81,8 +81,8 @@ func (k *KafkaProducer) Send(ctx context.Context, event types.EventData) error {
 		return err
 	}
 	// Add a 30s timeout so a broker that is unreachable does not leave
-	// the consumer blocked forever: the retry loop in SendWithRetry will
-	// retry on this timeout as it would on any other error.
+	// the consumer blocked forever: the caller's retry loop will retry on this
+	// timeout as it would on any other error.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	return k.writer.WriteMessages(ctx, kafka.Message{

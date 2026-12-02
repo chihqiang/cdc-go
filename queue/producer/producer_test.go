@@ -9,11 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chihqiang/cdc-go/lib/retry"
 	"github.com/chihqiang/cdc-go/types"
 	"github.com/stretchr/testify/assert"
 )
 
-// ---- mock producer for SendWithRetry tests ----
+// ---- mock producer for retry tests ----
 
 type mockProducer struct {
 	mu      atomic.Int32
@@ -37,63 +38,93 @@ func (m *mockProducer) Close() error {
 	return nil
 }
 
-func TestSendWithRetry_SuccessOnFirstTry(t *testing.T) {
+func testRetry(t *testing.T, maxRetries int) *retry.Retry {
+	t.Helper()
+	retryer, err := retry.New(retry.Config{
+		MaxRetries:        maxRetries,
+		InitialIntervalMS: 1,
+		MaxIntervalMS:     1,
+	})
+	assert.NoError(t, err)
+	return retryer
+}
+
+func TestProducerRetry_SuccessOnFirstTry(t *testing.T) {
 	out := &mockProducer{}
-	err := SendWithRetry(context.Background(), out, types.EventData{}, 3)
+	ctx := context.Background()
+	retryer := testRetry(t, 3)
+	err := retryer.Do(ctx, func() error {
+		return out.Send(ctx, types.EventData{})
+	}, IsRetriable)
 	assert.NoError(t, err)
 	assert.Len(t, out.sent, 1)
 }
 
-func TestSendWithRetry_RetriesThenSucceeds(t *testing.T) {
+func TestProducerRetry_RetriesThenSucceeds(t *testing.T) {
 	out := &mockProducer{failN: 2, sendErr: errors.New("network error")}
-	err := SendWithRetry(context.Background(), out, types.EventData{}, 3)
+	ctx := context.Background()
+	retryer := testRetry(t, 3)
+	err := retryer.Do(ctx, func() error {
+		return out.Send(ctx, types.EventData{})
+	}, IsRetriable)
 	assert.NoError(t, err)
 	assert.Len(t, out.sent, 1)
 	assert.Equal(t, int32(3), out.mu.Load())
 }
 
-func TestSendWithRetry_ExhaustsRetries(t *testing.T) {
+func TestProducerRetry_ExhaustsRetries(t *testing.T) {
 	out := &mockProducer{failN: 99, sendErr: errors.New("network error")}
-	err := SendWithRetry(context.Background(), out, types.EventData{}, 2)
+	ctx := context.Background()
+	retryer := testRetry(t, 2)
+	err := retryer.Do(ctx, func() error {
+		return out.Send(ctx, types.EventData{})
+	}, IsRetriable)
 	assert.Error(t, err)
 	assert.Equal(t, "network error", err.Error())
 	assert.Empty(t, out.sent)
 }
 
-func TestSendWithRetry_NonRetriableReturnsImmediately(t *testing.T) {
+func TestProducerRetry_NonRetriableReturnsImmediately(t *testing.T) {
 	out := &mockProducer{failN: 99, sendErr: &json.MarshalerError{}}
-	err := SendWithRetry(context.Background(), out, types.EventData{}, 3)
+	ctx := context.Background()
+	retryer := testRetry(t, 3)
+	err := retryer.Do(ctx, func() error {
+		return out.Send(ctx, types.EventData{})
+	}, IsRetriable)
 	assert.Error(t, err)
 	// Should only have been called once, no retries.
 	assert.Equal(t, int32(1), out.mu.Load())
 }
 
-func TestSendWithRetry_ContextCanceled(t *testing.T) {
+func TestProducerRetry_ContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	out := &mockProducer{failN: 99, sendErr: errors.New("network error")}
-	err := SendWithRetry(ctx, out, types.EventData{}, 3)
+	retryer := testRetry(t, 3)
+	err := retryer.Do(ctx, func() error {
+		return out.Send(ctx, types.EventData{})
+	}, IsRetriable)
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
-func TestSendWithRetry_NilErrorIsNotRetriable(t *testing.T) {
-	assert.False(t, isRetriable(nil))
+func TestIsRetriable_NilError(t *testing.T) {
+	assert.False(t, IsRetriable(nil))
 }
 
 func TestIsRetriable_JSONErrors(t *testing.T) {
 	// json.SyntaxError
-	assert.False(t, isRetriable(&json.SyntaxError{}))
+	assert.False(t, IsRetriable(&json.SyntaxError{}))
 	// json.MarshalerError
-	assert.False(t, isRetriable(&json.MarshalerError{}))
+	assert.False(t, IsRetriable(&json.MarshalerError{}))
 	// json.UnsupportedTypeError
-	assert.False(t, isRetriable(&json.UnsupportedTypeError{}))
+	assert.False(t, IsRetriable(&json.UnsupportedTypeError{}))
 	// json.UnsupportedValueError
-	assert.False(t, isRetriable(&json.UnsupportedValueError{}))
+	assert.False(t, IsRetriable(&json.UnsupportedValueError{}))
 }
 
 func TestIsRetriable_GenericError(t *testing.T) {
-	assert.True(t, isRetriable(errors.New("some network error")))
-	assert.True(t, isRetriable(fmt.Errorf("wrapped: %w", errors.New("timeout"))))
+	assert.True(t, IsRetriable(errors.New("some network error")))
+	assert.True(t, IsRetriable(fmt.Errorf("wrapped: %w", errors.New("timeout"))))
 }
 
 func TestNewProducer_UnknownType(t *testing.T) {

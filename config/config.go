@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/chihqiang/cdc-go/lib/retry"
 	"github.com/chihqiang/cdc-go/queue/producer"
 	"github.com/chihqiang/cdc-go/source"
 	"github.com/chihqiang/cdc-go/store"
@@ -16,6 +17,7 @@ type Config struct {
 	Store    store.Config    `json:"store"`
 	Source   source.Config   `json:"source"`
 	Producer producer.Config `json:"producer"`
+	Retry    retry.Config    `json:"retry"`
 }
 
 // Load reads the configuration file at path and fills a Config with it.
@@ -41,6 +43,9 @@ func Load(path string) (*Config, error) {
 	reader := readin.New(readin.WithEnvExpansion())
 	if err := reader.LoadFile(path, cfg); err != nil {
 		return nil, fmt.Errorf("failed to load configuration from %s: %w", path, err)
+	}
+	if err := cfg.Retry.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid retry configuration: %w", err)
 	}
 	return cfg, nil
 }

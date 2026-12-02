@@ -14,6 +14,12 @@
 # the empty string. Expansion only ever fills a string or a key, so a value that
 # should be a list (e.g. exclude_table_regex) has to be written as a list here.
 
+# ---------- Retry Configuration ----------
+retry:
+  max_retries: 3
+  initial_interval_ms: 200
+  max_interval_ms: 2000
+
 # ---------- Offset Storage Configuration ----------
 store:
   type: "${STORE_TYPE:-file}"              # Storage type: file / redis

@@ -34,6 +34,9 @@ producer:
 	assert.Equal(t, "file", string(cfg.Store.Type))
 	assert.Equal(t, "mysql", string(cfg.Source.Type))
 	assert.Equal(t, "stdout", string(cfg.Producer.Type))
+	assert.Equal(t, 3, cfg.Retry.MaxRetries)
+	assert.Equal(t, 200, cfg.Retry.InitialIntervalMS)
+	assert.Equal(t, 2000, cfg.Retry.MaxIntervalMS)
 }
 
 func TestLoad_FileNotFound(t *testing.T) {
@@ -142,6 +145,51 @@ func TestConfigFileLoads(t *testing.T) {
 	assert.Equal(t, "stdout", string(cfg.Producer.Type))
 	assert.Equal(t, "127.0.0.1:3306", cfg.Source.Mysql.Addr)
 	assert.Equal(t, uint32(0), cfg.Source.Mysql.ServerID)
+	assert.Equal(t, 3, cfg.Retry.MaxRetries)
+	assert.Equal(t, 200, cfg.Retry.InitialIntervalMS)
+	assert.Equal(t, 2000, cfg.Retry.MaxIntervalMS)
+}
+
+func TestLoad_RetrySettings(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	content := `store:
+  type: file
+source:
+  type: mysql
+producer:
+  type: stdout
+retry:
+  max_retries: 5
+  initial_interval_ms: 100
+  max_interval_ms: 1000
+`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0644))
+
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, 5, cfg.Retry.MaxRetries)
+	assert.Equal(t, 100, cfg.Retry.InitialIntervalMS)
+	assert.Equal(t, 1000, cfg.Retry.MaxIntervalMS)
+}
+
+func TestLoad_InvalidRetrySettings(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	content := `store:
+  type: file
+source:
+  type: mysql
+producer:
+  type: stdout
+retry:
+  max_retries: -1
+`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0644))
+
+	_, err := Load(path)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "max_retries cannot be negative")
 }
 
 func TestConfig_StringShowsWhatWasLoaded(t *testing.T) {
