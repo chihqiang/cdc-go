@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/chihqiang/cdc-go/lib/retry"
 	"github.com/chihqiang/cdc-go/types"
 	"github.com/chihqiang/logx"
 	"github.com/chihqiang/readin"
@@ -207,7 +208,7 @@ func TestLogTask_WithoutASectionDeclaresNothing(t *testing.T) {
 	// at all: the name is what it is missing first.
 	tk := loadLogTask(t, "output:\n  type: stdout\n")
 
-	_, err := NewRunner(nil, tk)
+	_, err := NewRunner(nil, retry.DefaultConfig(), tk)
 	assert.ErrorContains(t, err, "no name")
 }
 

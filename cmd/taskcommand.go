@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/chihqiang/cdc-go/lib/retry"
 	"github.com/chihqiang/cdc-go/queue/consumer"
 	"github.com/chihqiang/cdc-go/task"
 	"github.com/chihqiang/cdc-go/types"
@@ -33,12 +34,13 @@ type TaskCommand struct {
 	consumer consumer.IConsumer
 	tasks    []task.ITask
 	commands []*cli.Command
+	retry    retry.Config
 }
 
 // NewTaskCommand creates a task command set. Supply its consumer and tasks with
 // SetConsumer and AppendTasks before running the returned commands.
 func NewTaskCommand() *TaskCommand {
-	c := &TaskCommand{}
+	c := &TaskCommand{retry: retry.DefaultConfig()}
 	c.commands = []*cli.Command{
 		c.RunCmd(),
 		c.RunByPkCmd(),
@@ -54,10 +56,19 @@ func (c *TaskCommand) SetConsumer(eventConsumer consumer.IConsumer) {
 	c.consumer = eventConsumer
 }
 
+// SetRetryConfig supplies the retry policy used for event handlers in run.
+func (c *TaskCommand) SetRetryConfig(cfg retry.Config) error {
+	if _, err := retry.New(cfg); err != nil {
+		return err
+	}
+	c.retry = cfg
+	return nil
+}
+
 // AppendTasks validates and appends tasks used by the commands.
 func (c *TaskCommand) AppendTasks(tasks ...task.ITask) error {
 	combinedTasks := append(append([]task.ITask(nil), c.tasks...), tasks...)
-	if _, err := task.NewRunner(nil, combinedTasks...); err != nil {
+	if _, err := task.NewRunner(nil, retry.DefaultConfig(), combinedTasks...); err != nil {
 		return fmt.Errorf("failed to append task command tasks: %w", err)
 	}
 	c.tasks = combinedTasks
@@ -278,7 +289,7 @@ func WithExecutionStats(name string, action cli.ActionFunc) cli.ActionFunc {
 }
 
 func (c *TaskCommand) newRunner(eventConsumer consumer.IConsumer, out *cli.Output) (*task.Runner, error) {
-	runner, err := task.NewRunner(eventConsumer, c.tasks...)
+	runner, err := task.NewRunner(eventConsumer, c.retry, c.tasks...)
 	if err != nil {
 		if eventConsumer != nil {
 			if cerr := eventConsumer.Close(); cerr != nil {

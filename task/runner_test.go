@@ -7,9 +7,31 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chihqiang/cdc-go/lib/retry"
 	"github.com/chihqiang/cdc-go/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+type transientTask struct {
+	main     Table
+	failures int
+	calls    int
+}
+
+func (t *transientTask) Name() string       { return "transient-task" }
+func (t *transientTask) MainTable() Table   { return t.main }
+func (t *transientTask) SubTables() []Table { return nil }
+func (t *transientTask) RunByPrimaryKey(context.Context, Table, types.EventRowData, types.PrimaryKey) error {
+	t.calls++
+	if t.calls <= t.failures {
+		return errors.New("temporary task failure")
+	}
+	return nil
+}
+func (t *transientTask) RunByTimeRange(context.Context, Table, time.Time, time.Time) error {
+	return nil
+}
 
 func TestRun_ExecutesTheTasksOfEveryEvent(t *testing.T) {
 	tk := &fakeTask{main: tableUser, subs: []Table{tableUserLog}}
@@ -128,6 +150,25 @@ func TestRun_RunsEveryTaskWatchingTheTable(t *testing.T) {
 
 	assert.ErrorContains(t, err, "the downstream is down")
 	assert.Len(t, failing.recorded(), 1)
+	assert.Len(t, working.recorded(), 1)
+}
+
+func TestRun_RetriesOnlyTheTaskThatFailed(t *testing.T) {
+	failing := &transientTask{main: tableUser, failures: 2}
+	working := &fakeTask{main: tableUser}
+	c := &fakeConsumer{events: []types.EventData{
+		change("app", "user", map[string]any{"id": int64(1)}),
+	}}
+	retryConfig := retry.Config{
+		MaxRetries:        2,
+		InitialIntervalMS: 1,
+		MaxIntervalMS:     1,
+	}
+	r, err := NewRunner(c, retryConfig, failing, working)
+	require.NoError(t, err)
+
+	assert.NoError(t, r.Run(context.Background()))
+	assert.Equal(t, 3, failing.calls)
 	assert.Len(t, working.recorded(), 1)
 }
 

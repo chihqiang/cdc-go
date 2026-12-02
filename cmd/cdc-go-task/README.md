@@ -106,6 +106,22 @@ configuration also shows settings for Redis, RabbitMQ, RocketMQ, and Pulsar.
 Environment references in either configuration use `${VAR}` or
 `${VAR:-fallback}` syntax.
 
+Each task that fails is retried independently, so a successful task for the
+same event is not rerun during these local attempts. Configure the retry count
+and exponential backoff in the task configuration:
+
+```yaml
+retry:
+  max_retries: 3
+  initial_interval_ms: 200
+  max_interval_ms: 2000
+```
+
+`max_retries` counts additional attempts after the first, per task and event
+delivery. If a task still fails, the middleware decides whether to redeliver the
+event; a redelivery can run all matching tasks again, so tasks should be
+repeatable. Redis lists do not support requeueing a failed message.
+
 ### `run-by-pk`
 
 Runs the named task for one row of its main table. The first argument is the
@@ -209,8 +225,9 @@ The command actions are in [`../taskcommand.go`](../taskcommand.go):
 2. `TaskCommand` holds the consumer, tasks and its `[]*cli.Command`. The
    `NewTaskCommand` constructor creates `run`, `run-by-pk`, `run-by-range`,
    `run-all-by-range` and `list-tasks`.
-3. The `run` command creates a `task.Runner` and starts consuming until the
-   process is canceled or the consumer exits.
+3. The `run` command creates a `task.Runner`, applies the configured retry
+   policy to event handlers, and consumes until the process is canceled or the
+   consumer exits.
 4. The runner matches each event's database and table to the task declarations.
    It reads a main table's `primary_key` or a sub table's `ref_column`, then
    calls `RunByPrimaryKey` on the matching task or tasks, passing the event's

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/chihqiang/cdc-go/lib/retry"
 	"github.com/chihqiang/cdc-go/queue/consumer"
 	"github.com/chihqiang/cdc-go/task"
 	"github.com/chihqiang/cli"
@@ -16,6 +17,7 @@ const TaskConfigFlag = "task-config"
 type TaskConfig struct {
 	Consumer consumer.Config `json:"consumer"`
 	Tasks    []task.LogTask  `json:"tasks"`
+	Retry    retry.Config    `json:"retry"`
 }
 
 // BuildTasks returns the configured tasks as task interfaces.
@@ -45,6 +47,9 @@ func LoadTaskConfig(path string) (*TaskConfig, error) {
 	if err := readin.New(readin.WithEnvExpansion()).LoadFile(path, cfg); err != nil {
 		return nil, fmt.Errorf("failed to load task configuration from %s: %w", path, err)
 	}
+	if err := cfg.Retry.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid retry configuration: %w", err)
+	}
 	return cfg, nil
 }
 
@@ -59,6 +64,9 @@ func TaskBefore(taskCommand *TaskCommand) cli.BeforeFunc {
 		}
 		cfg, err := LoadTaskConfig(in.String(TaskConfigFlag))
 		if err != nil {
+			return ctx, err
+		}
+		if err := taskCommand.SetRetryConfig(cfg.Retry); err != nil {
 			return ctx, err
 		}
 		if err := taskCommand.AppendTasks(cfg.BuildTasks()...); err != nil {
