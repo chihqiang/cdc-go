@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -47,6 +48,9 @@ type MysqlConfig struct {
 	// cdc-go -- reads the same server: MySQL drops the older connection when two
 	// clients connect with one id, so every client needs its own.
 	ServerID uint32 `json:"server_id"`
+	// ResetPositionOnInvalid resets the saved checkpoint after MySQL error 1236
+	// and starts from the current master position.
+	ResetPositionOnInvalid bool `json:"reset_position_on_invalid,default=false"`
 }
 
 // MySQLSource MySQL datasource specific implementation
@@ -60,6 +64,9 @@ type MySQLSource struct {
 	store store.IStore
 	// canal MySQL binlog parser instance
 	canal *canal.Canal
+	// canalFactory creates a fresh canal client when an invalid saved position
+	// requires restarting from the current master position.
+	canalFactory func() (*canal.Canal, error)
 	// cfg Datasource configuration information
 	cfg MysqlConfig
 	// eventDataChan Event data producer channel
@@ -83,31 +90,40 @@ type MysqlPosition struct {
 	Pos uint32 `json:"pos"`
 }
 
-// newCanalConfig builds the canal configuration for cfg. It is kept separate
+// newCanalConfig builds the canal configuration for the source. It is kept separate
 // from NewMySQLSource so the mapping from the configuration to the driver
 // settings can be tested without a MySQL server: building this value opens no
 // connection, while canal.NewCanal checks the server's binlog format when it is
 // constructed.
-func newCanalConfig(cfg MysqlConfig) *canal.Config {
+func (s *MySQLSource) newCanalConfig() *canal.Config {
 	cc := canal.NewDefaultConfig()
 
 	// Set database connection information
-	cc.Addr = cfg.Addr
-	cc.User = cfg.User
-	cc.Password = cfg.Password
-	if !commandExists("mysqldump") {
+	cc.Addr = s.cfg.Addr
+	cc.User = s.cfg.User
+	cc.Password = s.cfg.Password
+	if _, err := exec.LookPath("mysqldump"); err != nil {
 		cc.Dump.ExecutionPath = ""
 	}
-	cc.ExcludeTableRegex = cfg.ExcludeTableRegex
-	if len(cfg.IncludeTableRegex) > 0 {
-		cc.IncludeTableRegex = cfg.IncludeTableRegex
+	cc.ExcludeTableRegex = s.cfg.ExcludeTableRegex
+	if len(s.cfg.IncludeTableRegex) > 0 {
+		cc.IncludeTableRegex = s.cfg.IncludeTableRegex
 	}
 	// A zero server id keeps the random one the driver picked, which is what
 	// deployments without another replication client want.
-	if cfg.ServerID != 0 {
-		cc.ServerID = cfg.ServerID
+	if s.cfg.ServerID != 0 {
+		cc.ServerID = s.cfg.ServerID
 	}
 	return cc
+}
+
+func (s *MySQLSource) createCanal() (*canal.Canal, error) {
+	c, err := canal.NewCanal(s.newCanalConfig())
+	if err != nil {
+		return nil, err
+	}
+	c.SetEventHandler(s)
+	return c, nil
 }
 
 // NewMySQLSource Creates a MySQL datasource instance
@@ -117,7 +133,6 @@ func NewMySQLSource(cfg MysqlConfig) (ISource, error) {
 	if len(cfg.ExcludeTableRegex) == 0 {
 		cfg.ExcludeTableRegex = DefaultMysqlExcludeTableRegex
 	}
-	cc := newCanalConfig(cfg)
 
 	// Create MySQLSource instance
 	source := &MySQLSource{
@@ -126,14 +141,14 @@ func NewMySQLSource(cfg MysqlConfig) (ISource, error) {
 		runCtx:        context.Background(),
 	}
 	// Create canal instance
-	c, err := canal.NewCanal(cc)
+	source.canalFactory = source.createCanal
+	c, err := source.canalFactory()
 	if err != nil {
 		return nil, err
 	}
 
 	// Save canal instance and set event handler
 	source.canal = c
-	source.canal.SetEventHandler(source)
 	return source, nil
 }
 
@@ -163,31 +178,42 @@ func (s *MySQLSource) Run(ctx context.Context) error {
 
 	// Load last saved sync position
 	startPos := s.loadPosition()
-	// Create a channel to receive canal exit notifications
-	done := make(chan error, 1)
+	err := s.runFrom(ctx, startPos)
+	if err != nil && s.cfg.ResetPositionOnInvalid && ctx.Err() == nil && s.isBinlogReadError(err) {
+		startPos, err = s.resetPositionAfterBinlogError(ctx, startPos, err)
+		if err == nil {
+			err = s.runFrom(ctx, startPos)
+		}
+	}
+	s.stop()
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("canal operation error: %w", err)
+	}
+	return nil
+}
 
-	// Start canal listener in background goroutine
+func (s *MySQLSource) runFrom(ctx context.Context, pos mysql.Position) error {
+	s.mu.Lock()
+	c := s.canal
+	s.mu.Unlock()
+	if c == nil {
+		return fmt.Errorf("MySQL canal is not initialized")
+	}
+
+	done := make(chan error, 1)
 	go func() {
-		// Use RunFrom method to start syncing binlog from the specified position
-		err := s.canal.RunFrom(startPos)
-		done <- err
+		done <- c.RunFrom(pos)
 	}()
 
-	// Wait for context cancellation or canal error
 	select {
 	case <-ctx.Done():
-		// Context cancelled, stop canal and close the event channel so
-		// consumers know there will be no more events.
 		s.stop()
 		return ctx.Err()
 	case err := <-done:
-		// Canal returned (either error or nil). Close the event channel
-		// so consumers can exit their receive loops.
-		s.stop()
-		if err != nil {
-			return fmt.Errorf("canal operation error: %w", err)
-		}
-		return nil
+		return err
 	}
 }
 
@@ -407,6 +433,79 @@ func (s *MySQLSource) loadPosition() mysql.Position {
 	return mysql.Position{}
 }
 
+func (s *MySQLSource) resetPositionAfterBinlogError(ctx context.Context, oldPos mysql.Position, cause error) (mysql.Position, error) {
+	s.mu.Lock()
+	if !s.running {
+		s.mu.Unlock()
+		return mysql.Position{}, fmt.Errorf("source stopped before resetting its binlog position")
+	}
+	if s.canal != nil {
+		s.canal.Close()
+	}
+	s.canal = nil
+	if err := s.store.Delete(StoreKeyPosition); err != nil {
+		s.mu.Unlock()
+		return mysql.Position{}, fmt.Errorf("delete saved binlog position: %w", err)
+	}
+	s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return mysql.Position{}, err
+	}
+	c, err := s.canalFactory()
+	if err != nil {
+		return mysql.Position{}, fmt.Errorf("recreate MySQL canal after invalid position: %w", err)
+	}
+	latest, err := c.GetMasterPos()
+	if err != nil {
+		c.Close()
+		if clearErr := s.store.Delete(StoreKeyPosition); clearErr != nil {
+			return mysql.Position{}, fmt.Errorf("get current master position: %w (also failed to clear checkpoint: %v)", err, clearErr)
+		}
+		return mysql.Position{}, fmt.Errorf("get current master position: %w", err)
+	}
+	if latest.Name == "" || latest.Pos < 4 {
+		c.Close()
+		if err := s.store.Delete(StoreKeyPosition); err != nil {
+			return mysql.Position{}, fmt.Errorf("MySQL returned invalid current binlog position %q:%d (also failed to clear checkpoint: %v)", latest.Name, latest.Pos, err)
+		}
+		return mysql.Position{}, fmt.Errorf("MySQL returned invalid current binlog position %q:%d", latest.Name, latest.Pos)
+	}
+	if err := s.savePosition(latest); err != nil {
+		c.Close()
+		if clearErr := s.store.Delete(StoreKeyPosition); clearErr != nil {
+			return mysql.Position{}, fmt.Errorf("save current master position: %w (also failed to clear checkpoint: %v)", err, clearErr)
+		}
+		return mysql.Position{}, fmt.Errorf("save current master position: %w", err)
+	}
+
+	s.mu.Lock()
+	if !s.running || ctx.Err() != nil {
+		s.mu.Unlock()
+		c.Close()
+		if err := s.savePosition(latest); err != nil {
+			return mysql.Position{}, fmt.Errorf("source stopped during position reset; failed to preserve current position: %w", err)
+		}
+		if ctx.Err() != nil {
+			return mysql.Position{}, ctx.Err()
+		}
+		return mysql.Position{}, fmt.Errorf("source stopped during position reset")
+	}
+	s.canal = c
+	s.mu.Unlock()
+
+	logx.Warn(
+		"binlog read failed at saved position %s:%d with error %v; deleted checkpoint and restarting from current master position %s:%d; earlier changes may be skipped",
+		oldPos.Name, oldPos.Pos, cause, latest.Name, latest.Pos,
+	)
+	return latest, nil
+}
+
+func (s *MySQLSource) isBinlogReadError(err error) bool {
+	var mysqlErr *mysql.MyError
+	return errors.As(err, &mysqlErr) && mysqlErr.Code == mysql.ER_MASTER_FATAL_ERROR_READING_BINLOG
+}
+
 // savePosition Saves the current sync position
 // pos: Sync position to save
 // Returns: Possible errors
@@ -423,13 +522,4 @@ func (s *MySQLSource) savePosition(pos mysql.Position) error {
 	// needed here. Holding s.mu across store.Set would deadlock with stop(),
 	// which waits for s.mu while canal.Close() may still be calling OnPosSynced.
 	return s.store.Set(StoreKeyPosition, positionBytes)
-}
-
-// commandExists reports whether cmd can be found on the PATH. It tells
-// NewMySQLSource whether mysqldump is available: canal dumps the table schema
-// with it before it reads the binlog, and an execution path pointing at a
-// mysqldump that is not there makes that dump fail.
-func commandExists(cmd string) bool {
-	_, err := exec.LookPath(cmd)
-	return err == nil
 }

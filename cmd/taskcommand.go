@@ -15,6 +15,7 @@ import (
 	"github.com/chihqiang/cdc-go/task"
 	"github.com/chihqiang/cdc-go/types"
 	"github.com/chihqiang/cli"
+	"github.com/chihqiang/logx"
 )
 
 const (
@@ -126,16 +127,16 @@ func (c *TaskCommand) RunCmd() *cli.Command {
 			for _, registeredTask := range c.tasks {
 				taskNames = append(taskNames, registeredTask.Name())
 			}
-			out.Infof("starting task runner with consumer %T and tasks [%s], consuming events",
+			logx.Info("starting task runner with consumer %T and tasks [%s], consuming events",
 				c.consumer, strings.Join(taskNames, ", "))
 			err = runner.Run(ctx)
 			if err != nil && ctx.Err() == nil {
-				out.Errorf("task runner stopped with error: %v", err)
+				logx.Error("task runner stopped with error: %v", err)
 			} else {
-				out.Info("task runner stopped")
+				logx.Info("task runner stopped")
 			}
 			if cerr := runner.Close(); cerr != nil {
-				out.Errorf("failed to close runner: %v", cerr)
+				logx.Error("failed to close runner: %v", cerr)
 			}
 			return err
 		},
@@ -159,7 +160,7 @@ func (c *TaskCommand) RunByPkCmd() *cli.Command {
 				return err
 			}
 
-			out.Infof("running the task %s for the row %s of its main table", args.First(), args.Get(1))
+			logx.Info("running the task %s for the row %s of its main table", args.First(), args.Get(1))
 			return runner.RunTaskByPrimaryKey(ctx, args.First(), types.EventRowData{}, types.NewPrimaryKey(args.Get(1)))
 		}),
 	}
@@ -186,7 +187,7 @@ func (c *TaskCommand) RunByRangeCmd() *cli.Command {
 				return err
 			}
 
-			out.Infof("running the task %s for its main table from %s to %s", args.First(), start, end)
+			logx.Info("running the task %s for its main table from %s to %s", args.First(), start, end)
 			return runner.RunTaskByTimeRange(ctx, args.First(), start, end)
 		}),
 	}
@@ -221,10 +222,10 @@ func (c *TaskCommand) RunAllByRangeCmd() *cli.Command {
 			}
 			exclude := in.StringSlice(flagExclude)
 			if len(exclude) > 0 {
-				out.Infof("running the tasks from %s to %s, leaving out %s",
+				logx.Info("running the tasks from %s to %s, leaving out %s",
 					start, end, strings.Join(exclude, ", "))
 			} else {
-				out.Infof("running all %d task(s) from %s to %s", len(c.tasks), start, end)
+				logx.Info("running all %d task(s) from %s to %s", len(c.tasks), start, end)
 			}
 			return runner.RunAllByTimeRange(ctx, start, end, exclude...)
 		}),
@@ -276,7 +277,7 @@ func WithExecutionStats(name string, action cli.ActionFunc) cli.ActionFunc {
 		defer func() {
 			var after runtime.MemStats
 			runtime.ReadMemStats(&after)
-			out.Infof("command %s finished: duration=%s, allocated=%d bytes, heap-in-use=%d bytes (change=%+d bytes)",
+			logx.Info("command %s finished: duration=%s, allocated=%d bytes, heap-in-use=%d bytes (change=%+d bytes)",
 				name,
 				time.Since(start).Round(time.Millisecond),
 				after.TotalAlloc-before.TotalAlloc,
@@ -301,7 +302,7 @@ func (c *TaskCommand) newRunner(eventConsumer consumer.IConsumer, out *cli.Outpu
 	if err != nil {
 		if eventConsumer != nil {
 			if cerr := eventConsumer.Close(); cerr != nil {
-				out.Errorf("failed to close consumer after runner creation error: %v", cerr)
+				logx.Error("failed to close consumer after runner creation error: %v", cerr)
 			}
 		}
 		return nil, fmt.Errorf("failed to create task runner: %w", err)
