@@ -49,6 +49,7 @@ source:
     # dump threads connected right now -- see "Selecting a replication server
     # id" in the README.
     server_id: "${SOURCE_MYSQL_SERVER_ID:-0}"
+    reset_position_on_invalid: "${SOURCE_MYSQL_RESET_POSITION_ON_INVALID:-false}" # Reset on MySQL error 1236 and resume from current position
     exclude_table_regex:              # Tables to exclude (regex patterns)
       - "mysql.*"
       - "information_schema.*"

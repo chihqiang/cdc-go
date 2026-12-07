@@ -37,6 +37,7 @@ producer:
 	assert.Equal(t, 3, cfg.Retry.MaxRetries)
 	assert.Equal(t, 200, cfg.Retry.InitialIntervalMS)
 	assert.Equal(t, 2000, cfg.Retry.MaxIntervalMS)
+	assert.False(t, cfg.Source.Mysql.ResetPositionOnInvalid)
 }
 
 func TestLoad_FileNotFound(t *testing.T) {
@@ -89,6 +90,26 @@ producer:
 	assert.Equal(t, uint32(4321), cfg.Source.Mysql.ServerID)
 }
 
+func TestLoad_ResetPositionOnInvalid(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	t.Setenv("SOURCE_MYSQL_RESET_POSITION_ON_INVALID", "true")
+	content := `store:
+  type: file
+source:
+  type: mysql
+  mysql:
+    reset_position_on_invalid: "${SOURCE_MYSQL_RESET_POSITION_ON_INVALID:-false}"
+producer:
+  type: stdout
+`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0644))
+
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	assert.True(t, cfg.Source.Mysql.ResetPositionOnInvalid)
+}
+
 func TestLoad_ServerIDFromEnv(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yml")
@@ -137,6 +158,7 @@ producer:
 // program uses, so the documentation that points at it cannot describe a file
 // that stopped parsing.
 func TestConfigFileLoads(t *testing.T) {
+	t.Setenv("SOURCE_MYSQL_RESET_POSITION_ON_INVALID", "")
 	cfg, err := Load(filepath.Join("..", "config.yml"))
 	require.NoError(t, err)
 
@@ -145,6 +167,7 @@ func TestConfigFileLoads(t *testing.T) {
 	assert.Equal(t, "stdout", string(cfg.Producer.Type))
 	assert.Equal(t, "127.0.0.1:3306", cfg.Source.Mysql.Addr)
 	assert.Equal(t, uint32(0), cfg.Source.Mysql.ServerID)
+	assert.False(t, cfg.Source.Mysql.ResetPositionOnInvalid)
 	assert.Equal(t, 3, cfg.Retry.MaxRetries)
 	assert.Equal(t, 200, cfg.Retry.InitialIntervalMS)
 	assert.Equal(t, 2000, cfg.Retry.MaxIntervalMS)

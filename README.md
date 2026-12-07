@@ -170,6 +170,101 @@ The file store writes atomically (temporary file + rename), so a crash cannot
 leave a half-written position. Use Redis when several processes or pods must
 share a position, or when the local filesystem is ephemeral.
 
+#### Recovering an invalid binlog position
+
+On startup, `cdc-go` resumes from the last saved MySQL binlog file and position.
+If MySQL reports an error such as
+`ERROR 1236 (HY000): Client requested source to start replication from position > file size`,
+the saved position is beyond the size of that binlog file. This can happen when
+binlogs have been purged or reset, or when the stored position belongs to a
+different or rebuilt MySQL instance.
+
+Stop `cdc-go` before inspecting or changing the checkpoint. Check the saved
+value in the configured store:
+
+- With the default file store, the checkpoint is JSON under `store.file.dir`
+  (default `runtime`). It contains a binlog file and position, for example:
+  `{"file":"mysql-bin.000002","pos":20664}`.
+- With Redis, read the `_cdc_trigger_position` key from the configured Redis
+  database, for example: `redis-cli GET _cdc_trigger_position`.
+
+On the same MySQL instance that `cdc-go` connects to, inspect the available
+logs and the current position:
+
+```sql
+SHOW BINARY LOGS;
+SHOW MASTER STATUS;
+```
+
+On MySQL 8.4, use `SHOW BINARY LOG STATUS` if `SHOW MASTER STATUS` is
+unavailable. Compare the saved `pos` with the size of its binlog in
+`SHOW BINARY LOGS`; the saved position must not be beyond that file. Also
+confirm that the saved file exists and that `cdc-go` is connected to the
+intended MySQL instance.
+
+To enable automatic reset after a binlog startup failure, set
+`source.mysql.reset_position_on_invalid: true`, or set
+`SOURCE_MYSQL_RESET_POSITION_ON_INVALID=true` when using the example
+configuration. When MySQL returns error 1236
+(`ER_MASTER_FATAL_ERROR_READING_BINLOG`), `cdc-go` closes the old Canal
+connection, deletes the saved checkpoint, creates a fresh connection, and
+resumes from the current master position. Error 1236 is a general fatal binlog
+read error, so this setting can also reset after a binlog error unrelated to an
+outdated position. This is equivalent to choosing **Start from the current
+position** below: changes before that point may be skipped. Other MySQL error
+codes are returned without resetting the checkpoint. The default is `false`,
+which preserves the existing behavior and reports the binlog error instead.
+
+Choose a recovery strategy based on whether replay or data loss is acceptable:
+
+- **Replay retained logs:** if the checkpoint file is unavailable or invalid,
+  take the `File` from the first row of `SHOW BINARY LOGS` and start at position
+  `4`. The filename comes from MySQL; `4` is the standard start offset after
+  the binlog file header, not a value returned by `SHOW BINARY LOGS` or the
+  current position. For example, if the first row lists `binlog.000001`, you
+  can inspect its events from the beginning with:
+
+  ```sql
+  SHOW BINLOG EVENTS IN 'binlog.000001' FROM 4 LIMIT 10;
+  ```
+
+  The result includes `Log_name` and `Pos`. To replay from the beginning, use
+  those columns from the **first returned row** as the checkpoint's `file` and
+  `pos` values. That row normally has `Log_name = 'binlog.000001'` and
+  `Pos = 4`; do not use a later row, which would skip earlier events. `Pos` is
+  the start of that event, while `End_log_pos` is the position after it.
+
+  This replays the retained binlogs and can duplicate events already delivered.
+  Binlogs purged before that earliest file cannot be recovered this way.
+- **Start from the current position:** use the `File` and `Position` returned
+  by `SHOW MASTER STATUS` (or `SHOW BINARY LOG STATUS`) as the new checkpoint.
+  This skips all changes before that position that have not yet been delivered.
+- **Preserve continuity:** if neither duplicates nor missed events are
+  acceptable, restore the original binlogs/checkpoint or perform a consistent
+  snapshot and reinitialize CDC from its matching binlog position.
+
+For a file store, back up the checkpoint and, while `cdc-go` is stopped, update
+its JSON value (do not replace it with only a binlog filename). For example,
+if the first row of `SHOW BINARY LOGS` is `binlog.000001`, starting from that
+file's beginning would be:
+
+```json
+{"file":"binlog.000001","pos":4}
+```
+
+For Redis, write the same JSON value to `_cdc_trigger_position` in the
+configured database. For example, with the default local Redis address and DB:
+
+```bash
+redis-cli -h 127.0.0.1 -p 6379 -n 0 SET _cdc_trigger_position '{"file":"binlog.000001","pos":4}'
+```
+
+Use the actual file and position selected for recovery, and configure the Redis
+address, credentials and database to match `store.redis`. Do not copy the
+`File_size` from `SHOW BINARY LOGS` into the checkpoint as a general repair: it
+is a file size, not proof that all earlier events were processed. Starting from
+the current master position is an explicit choice to skip earlier events.
+
 ### `source`
 
 | Key | Default | Description |
@@ -179,6 +274,7 @@ share a position, or when the local filesystem is ephemeral.
 | `mysql.user` | `root` | MySQL user. |
 | `mysql.password` | — | MySQL password. Prefer a secret from the environment. |
 | `mysql.server_id` | `0` | Replication server id. `0` picks a random id in 1001–2000. |
+| `mysql.reset_position_on_invalid` | `false` | On any MySQL error 1236 while reading the binlog, delete the saved checkpoint and resume from the current master position. Error 1236 can also indicate other binlog failures; earlier changes may be skipped. |
 | `mysql.exclude_table_regex` | system schemas (see example) | Tables to skip. |
 | `mysql.include_table_regex` | empty (all) | When non-empty, only matching tables are captured. |
 
@@ -220,7 +316,8 @@ retrying. The retry wait is interrupted when the application context is canceled
 Store:    STORE_TYPE, STORE_FILE_DIR, STORE_REDIS_ADDR, STORE_REDIS_PASSWORD,
           STORE_REDIS_DB
 Source:   SOURCE_TYPE, SOURCE_MYSQL_ADDR, SOURCE_MYSQL_USER,
-          SOURCE_MYSQL_PASSWORD, SOURCE_MYSQL_SERVER_ID
+          SOURCE_MYSQL_PASSWORD, SOURCE_MYSQL_SERVER_ID,
+          SOURCE_MYSQL_RESET_POSITION_ON_INVALID
 Producer: PRODUCER_TYPE,
           PRODUCER_KAFKA_BROKERS, PRODUCER_KAFKA_TOPIC,
           PRODUCER_RABBITMQ_URL, PRODUCER_RABBITMQ_EXCHANGE,

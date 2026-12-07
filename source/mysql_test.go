@@ -187,7 +187,8 @@ func TestMysqlPosition_MarshalUnmarshal(t *testing.T) {
 // ---- savePosition / loadPosition tests with in-memory store ----
 
 type memStore struct {
-	data map[string][]byte
+	data        map[string][]byte
+	deleteCalls int
 }
 
 func (m *memStore) Set(key string, value []byte) error {
@@ -209,11 +210,40 @@ func (m *memStore) Has(key string) bool {
 }
 
 func (m *memStore) Delete(key string) error {
+	m.deleteCalls++
 	delete(m.data, key)
 	return nil
 }
 
 func (m *memStore) Close() error { return nil }
+
+type fakeCanalClient struct {
+	runErr     error
+	masterPos  mysql.Position
+	closePos   mysql.Position
+	runPos     []mysql.Position
+	closed     bool
+	onClosePos func(mysql.Position)
+}
+
+func (c *fakeCanalClient) RunFrom(pos mysql.Position) error {
+	c.runPos = append(c.runPos, pos)
+	if c.runErr == nil {
+		c.closePos = pos
+	}
+	return c.runErr
+}
+
+func (c *fakeCanalClient) GetMasterPos() (mysql.Position, error) {
+	return c.masterPos, nil
+}
+
+func (c *fakeCanalClient) Close() {
+	c.closed = true
+	if c.onClosePos != nil {
+		c.onClosePos(c.closePos)
+	}
+}
 
 func TestSavePosition(t *testing.T) {
 	ms := &memStore{data: map[string][]byte{}}
@@ -240,14 +270,15 @@ func TestNewSource_UnknownType(t *testing.T) {
 // ---- newCanalConfig tests ----
 
 func TestNewCanalConfig_ConfiguredServerID(t *testing.T) {
-	cc := newCanalConfig(MysqlConfig{
+	s := &MySQLSource{cfg: MysqlConfig{
 		Addr:              "10.0.0.1:3306",
 		User:              "cdcgo",
 		Password:          "secret",
 		ServerID:          4321,
 		ExcludeTableRegex: []string{`^mysql\.`},
 		IncludeTableRegex: []string{`^app\.orders$`},
-	})
+	}}
+	cc := s.newCanalConfig()
 
 	assert.Equal(t, uint32(4321), cc.ServerID)
 	assert.Equal(t, "10.0.0.1:3306", cc.Addr)
@@ -261,7 +292,7 @@ func TestNewCanalConfig_ServerIDDefaultsToRandomRange(t *testing.T) {
 	// Without a configured id the driver picks one in 1001-2000; keeping that
 	// behaviour is what lets a deployment without other replication clients
 	// run unchanged.
-	cc := newCanalConfig(MysqlConfig{})
+	cc := (&MySQLSource{}).newCanalConfig()
 	assert.GreaterOrEqual(t, cc.ServerID, uint32(1001))
 	assert.LessOrEqual(t, cc.ServerID, uint32(2000))
 }
@@ -329,6 +360,105 @@ func TestLoadPosition_CorruptedData_NoCanal(t *testing.T) {
 	pos := s.loadPosition()
 	assert.Equal(t, "", pos.Name)
 	assert.Equal(t, uint32(0), pos.Pos)
+}
+
+func TestIsBinlogReadError(t *testing.T) {
+	s := &MySQLSource{}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "position beyond file size",
+			err:  fmt.Errorf("canal failed: %w", mysql.NewError(mysql.ER_MASTER_FATAL_ERROR_READING_BINLOG, "Client requested source to start replication from position > file size")),
+			want: true,
+		},
+		{
+			name: "missing binlog file",
+			err:  mysql.NewError(mysql.ER_MASTER_FATAL_ERROR_READING_BINLOG, "Could not find first log file name in binary log index file"),
+			want: true,
+		},
+		{
+			name: "other error 1236 also resets",
+			err:  mysql.NewError(mysql.ER_MASTER_FATAL_ERROR_READING_BINLOG, "Could not parse relay log event entry"),
+			want: true,
+		},
+		{
+			name: "different MySQL error code",
+			err:  mysql.NewError(1064, "position > file size"),
+		},
+		{name: "non-MySQL error", err: fmt.Errorf("connection refused")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, s.isBinlogReadError(tt.err))
+		})
+	}
+}
+
+func TestRun_ResetPositionOnMySQL1236(t *testing.T) {
+	oldPos := mysql.Position{Name: "binlog.000002", Pos: 20664}
+	latestPos := mysql.Position{Name: "binlog.000002", Pos: 157}
+	positionData, err := json.Marshal(MysqlPosition{File: oldPos.Name, Pos: oldPos.Pos})
+	assert.NoError(t, err)
+	ms := &memStore{data: map[string][]byte{StoreKeyPosition: positionData}}
+	oldCanal := &fakeCanalClient{
+		runErr:   mysql.NewError(mysql.ER_MASTER_FATAL_ERROR_READING_BINLOG, "Could not parse relay log event entry"),
+		closePos: oldPos,
+	}
+	newCanal := &fakeCanalClient{masterPos: latestPos}
+	s := &MySQLSource{
+		store:         ms,
+		canal:         oldCanal,
+		cfg:           MysqlConfig{ResetPositionOnInvalid: true},
+		eventDataChan: make(chan types.EventData),
+		runCtx:        context.Background(),
+	}
+	oldCanal.onClosePos = func(pos mysql.Position) {
+		assert.NoError(t, s.OnPosSynced(nil, pos, nil, true))
+	}
+	s.canalFactory = func() (canalClient, error) {
+		newCanal.onClosePos = func(pos mysql.Position) {
+			assert.NoError(t, s.OnPosSynced(nil, pos, nil, true))
+		}
+		return newCanal, nil
+	}
+
+	err = s.Run(context.Background())
+
+	assert.NoError(t, err)
+	assert.Equal(t, []mysql.Position{oldPos}, oldCanal.runPos)
+	assert.Equal(t, []mysql.Position{latestPos}, newCanal.runPos)
+	assert.True(t, oldCanal.closed)
+	assert.Equal(t, 1, ms.deleteCalls)
+	var saved MysqlPosition
+	assert.NoError(t, json.Unmarshal(ms.data[StoreKeyPosition], &saved))
+	assert.Equal(t, MysqlPosition{File: latestPos.Name, Pos: latestPos.Pos}, saved)
+}
+
+func TestRun_DoesNotResetPositionByDefault(t *testing.T) {
+	oldPos := mysql.Position{Name: "binlog.000002", Pos: 20664}
+	positionData, err := json.Marshal(MysqlPosition{File: oldPos.Name, Pos: oldPos.Pos})
+	assert.NoError(t, err)
+	ms := &memStore{data: map[string][]byte{StoreKeyPosition: positionData}}
+	oldCanal := &fakeCanalClient{
+		runErr:   mysql.NewError(mysql.ER_MASTER_FATAL_ERROR_READING_BINLOG, "Client requested source to start replication from position > file size"),
+		closePos: oldPos,
+	}
+	s := &MySQLSource{
+		store:         ms,
+		canal:         oldCanal,
+		eventDataChan: make(chan types.EventData),
+		runCtx:        context.Background(),
+	}
+
+	err = s.Run(context.Background())
+
+	assert.Error(t, err)
+	assert.Equal(t, []mysql.Position{oldPos}, oldCanal.runPos)
+	assert.Equal(t, 0, ms.deleteCalls)
 }
 
 // ---- rowToMap: additional type coverage ----
@@ -718,19 +848,4 @@ func TestOnPosSynced(t *testing.T) {
 	_ = json.Unmarshal(data, &savedPos)
 	assert.Equal(t, "mysql-bin.000003", savedPos.File)
 	assert.Equal(t, uint32(300), savedPos.Pos)
-}
-
-// ---- commandExists tests ----
-
-func TestCommandExists_True(t *testing.T) {
-	// "ls" is available on all Unix-like systems.
-	assert.True(t, commandExists("ls"))
-}
-
-func TestCommandExists_False(t *testing.T) {
-	assert.False(t, commandExists("this-command-does-not-exist-12345"))
-}
-
-func TestCommandExists_EmptyString(t *testing.T) {
-	assert.False(t, commandExists(""))
 }
