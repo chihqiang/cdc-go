@@ -63,10 +63,10 @@ type MySQLSource struct {
 	// store Storage interface for persisting or reading offsets and states
 	store store.IStore
 	// canal MySQL binlog parser instance
-	canal canalClient
+	canal *canal.Canal
 	// canalFactory creates a fresh canal client when an invalid saved position
 	// requires restarting from the current master position.
-	canalFactory func() (canalClient, error)
+	canalFactory func() (*canal.Canal, error)
 	// cfg Datasource configuration information
 	cfg MysqlConfig
 	// eventDataChan Event data producer channel
@@ -79,12 +79,6 @@ type MySQLSource struct {
 	// runCtx is the context under which Run was called, used to unblock
 	// OnRow when the source is being shut down.
 	runCtx context.Context
-}
-
-type canalClient interface {
-	RunFrom(mysql.Position) error
-	GetMasterPos() (mysql.Position, error)
-	Close()
 }
 
 // MysqlPosition MySQL binlog position structure
@@ -123,7 +117,7 @@ func (s *MySQLSource) newCanalConfig() *canal.Config {
 	return cc
 }
 
-func (s *MySQLSource) createCanal() (canalClient, error) {
+func (s *MySQLSource) createCanal() (*canal.Canal, error) {
 	c, err := canal.NewCanal(s.newCanalConfig())
 	if err != nil {
 		return nil, err

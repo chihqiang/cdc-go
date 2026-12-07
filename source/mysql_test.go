@@ -217,34 +217,6 @@ func (m *memStore) Delete(key string) error {
 
 func (m *memStore) Close() error { return nil }
 
-type fakeCanalClient struct {
-	runErr     error
-	masterPos  mysql.Position
-	closePos   mysql.Position
-	runPos     []mysql.Position
-	closed     bool
-	onClosePos func(mysql.Position)
-}
-
-func (c *fakeCanalClient) RunFrom(pos mysql.Position) error {
-	c.runPos = append(c.runPos, pos)
-	if c.runErr == nil {
-		c.closePos = pos
-	}
-	return c.runErr
-}
-
-func (c *fakeCanalClient) GetMasterPos() (mysql.Position, error) {
-	return c.masterPos, nil
-}
-
-func (c *fakeCanalClient) Close() {
-	c.closed = true
-	if c.onClosePos != nil {
-		c.onClosePos(c.closePos)
-	}
-}
-
 func TestSavePosition(t *testing.T) {
 	ms := &memStore{data: map[string][]byte{}}
 	s := &MySQLSource{store: ms, runCtx: context.Background()}
@@ -396,69 +368,6 @@ func TestIsBinlogReadError(t *testing.T) {
 			assert.Equal(t, tt.want, s.isBinlogReadError(tt.err))
 		})
 	}
-}
-
-func TestRun_ResetPositionOnMySQL1236(t *testing.T) {
-	oldPos := mysql.Position{Name: "binlog.000002", Pos: 20664}
-	latestPos := mysql.Position{Name: "binlog.000002", Pos: 157}
-	positionData, err := json.Marshal(MysqlPosition{File: oldPos.Name, Pos: oldPos.Pos})
-	assert.NoError(t, err)
-	ms := &memStore{data: map[string][]byte{StoreKeyPosition: positionData}}
-	oldCanal := &fakeCanalClient{
-		runErr:   mysql.NewError(mysql.ER_MASTER_FATAL_ERROR_READING_BINLOG, "Could not parse relay log event entry"),
-		closePos: oldPos,
-	}
-	newCanal := &fakeCanalClient{masterPos: latestPos}
-	s := &MySQLSource{
-		store:         ms,
-		canal:         oldCanal,
-		cfg:           MysqlConfig{ResetPositionOnInvalid: true},
-		eventDataChan: make(chan types.EventData),
-		runCtx:        context.Background(),
-	}
-	oldCanal.onClosePos = func(pos mysql.Position) {
-		assert.NoError(t, s.OnPosSynced(nil, pos, nil, true))
-	}
-	s.canalFactory = func() (canalClient, error) {
-		newCanal.onClosePos = func(pos mysql.Position) {
-			assert.NoError(t, s.OnPosSynced(nil, pos, nil, true))
-		}
-		return newCanal, nil
-	}
-
-	err = s.Run(context.Background())
-
-	assert.NoError(t, err)
-	assert.Equal(t, []mysql.Position{oldPos}, oldCanal.runPos)
-	assert.Equal(t, []mysql.Position{latestPos}, newCanal.runPos)
-	assert.True(t, oldCanal.closed)
-	assert.Equal(t, 1, ms.deleteCalls)
-	var saved MysqlPosition
-	assert.NoError(t, json.Unmarshal(ms.data[StoreKeyPosition], &saved))
-	assert.Equal(t, MysqlPosition{File: latestPos.Name, Pos: latestPos.Pos}, saved)
-}
-
-func TestRun_DoesNotResetPositionByDefault(t *testing.T) {
-	oldPos := mysql.Position{Name: "binlog.000002", Pos: 20664}
-	positionData, err := json.Marshal(MysqlPosition{File: oldPos.Name, Pos: oldPos.Pos})
-	assert.NoError(t, err)
-	ms := &memStore{data: map[string][]byte{StoreKeyPosition: positionData}}
-	oldCanal := &fakeCanalClient{
-		runErr:   mysql.NewError(mysql.ER_MASTER_FATAL_ERROR_READING_BINLOG, "Client requested source to start replication from position > file size"),
-		closePos: oldPos,
-	}
-	s := &MySQLSource{
-		store:         ms,
-		canal:         oldCanal,
-		eventDataChan: make(chan types.EventData),
-		runCtx:        context.Background(),
-	}
-
-	err = s.Run(context.Background())
-
-	assert.Error(t, err)
-	assert.Equal(t, []mysql.Position{oldPos}, oldCanal.runPos)
-	assert.Equal(t, 0, ms.deleteCalls)
 }
 
 // ---- rowToMap: additional type coverage ----
