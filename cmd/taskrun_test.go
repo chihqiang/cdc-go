@@ -106,6 +106,7 @@ func TestTaskCommand_InitializesCommandValuesAndFlags(t *testing.T) {
 }
 
 func TestTaskCommand_ListsRegisteredTasks(t *testing.T) {
+	logs := logsOf(t)
 	command := NewTaskCommand()
 	assert.NoError(t, command.AppendTasks(
 		&task.LogTask{
@@ -127,10 +128,11 @@ func TestTaskCommand_ListsRegisteredTasks(t *testing.T) {
 	assert.Contains(t, output, "app.user_log")
 	assert.Contains(t, output, "order-sync")
 	assert.Contains(t, output, "app.order")
-	assert.Contains(t, output, "command list-tasks finished:")
+	assert.Contains(t, logs(), "command list-tasks finished:")
 }
 
 func TestTaskCommand_ListTasksWhenNoTasksRegistered(t *testing.T) {
+	logs := logsOf(t)
 	output := stdoutOf(t, func() {
 		assert.NoError(t, appForTaskCommand(NewTaskCommand()).Run(context.Background(), []string{
 			"external-app", "list-tasks",
@@ -138,7 +140,7 @@ func TestTaskCommand_ListTasksWhenNoTasksRegistered(t *testing.T) {
 	})
 
 	assert.Contains(t, output, "No tasks registered.")
-	assert.Contains(t, output, "command list-tasks finished:")
+	assert.Contains(t, logs(), "command list-tasks finished:")
 }
 
 func TestTaskCommand_RunsInjectedTasksAndConsumer(t *testing.T) {
@@ -154,34 +156,32 @@ func TestTaskCommand_RunsInjectedTasksAndConsumer(t *testing.T) {
 	assert.NoError(t, err)
 	app := appForTaskCommand(command)
 
-	output := stdoutOf(t, func() {
-		assert.NoError(t, app.Run(context.Background(), []string{
-			"external-app", "run-by-pk", "user-sync", "42",
-		}))
-		assert.NoError(t, app.Run(context.Background(), []string{
-			"external-app", "run-by-range", "user-sync",
-			"2026-10-17 00:00:00", "2026-10-18 00:00:00",
-		}))
-		assert.NoError(t, app.Run(context.Background(), []string{
-			"external-app", "run-all-by-range",
-			"2026-10-17 00:00:00", "2026-10-18 00:00:00",
-		}))
-		assert.NoError(t, app.Run(context.Background(), []string{"external-app", "run"}))
-	})
+	assert.NoError(t, app.Run(context.Background(), []string{
+		"external-app", "run-by-pk", "user-sync", "42",
+	}))
+	assert.NoError(t, app.Run(context.Background(), []string{
+		"external-app", "run-by-range", "user-sync",
+		"2026-10-17 00:00:00", "2026-10-18 00:00:00",
+	}))
+	assert.NoError(t, app.Run(context.Background(), []string{
+		"external-app", "run-all-by-range",
+		"2026-10-17 00:00:00", "2026-10-18 00:00:00",
+	}))
+	assert.NoError(t, app.Run(context.Background(), []string{"external-app", "run"}))
 
 	assert.True(t, eventConsumer.consumed)
 	assert.True(t, eventConsumer.closed)
 	assert.Contains(t, logs(), "the row 42 of app.user")
 	assert.Contains(t, logs(), "app.user from")
 	assert.Contains(t, logs(), "app.user_log from")
-	assert.Contains(t, output, "command run-by-pk finished: duration=")
-	assert.Contains(t, output, "allocated=")
-	assert.Contains(t, output, "heap-in-use=")
-	assert.Contains(t, output, "command run-by-range finished: duration=")
-	assert.Contains(t, output, "command run-all-by-range finished: duration=")
-	assert.NotContains(t, output, "command run finished:")
-	assert.Contains(t, output, "starting task runner with consumer *cmd.taskCommandsTestConsumer and tasks [user-sync], consuming events")
-	assert.Contains(t, output, "task runner stopped")
+	assert.Contains(t, logs(), "command run-by-pk finished: duration=")
+	assert.Contains(t, logs(), "allocated=")
+	assert.Contains(t, logs(), "heap-in-use=")
+	assert.Contains(t, logs(), "command run-by-range finished: duration=")
+	assert.Contains(t, logs(), "command run-all-by-range finished: duration=")
+	assert.NotContains(t, logs(), "command run finished:")
+	assert.Contains(t, logs(), "starting task runner with consumer *cmd.taskCommandsTestConsumer and tasks [user-sync], consuming events")
+	assert.Contains(t, logs(), "task runner stopped")
 }
 
 func TestTaskCommand_RetriesConsumerHandler(t *testing.T) {
